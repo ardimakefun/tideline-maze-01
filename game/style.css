@@ -1,6 +1,6 @@
 /* Tideline stage: one fixed 1280x800 canvas, letterboxed on any desktop. */
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: #07131d; height: 100%; }
+html, body { margin: 0; padding: 0; background: #07131d; height: 100%; overflow: hidden; }
 body {
   display: flex; align-items: center; justify-content: center;
   font-family: Georgia, "Times New Roman", serif; color: #d9e8dd;
@@ -13,4 +13,3 @@ body {
   cursor: crosshair; background: #0b2233;
 }
 #fallback { position: absolute; left: -9999px; }
-</style>
