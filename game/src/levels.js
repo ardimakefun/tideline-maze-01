@@ -37,7 +37,7 @@ export const LEVELS = [
     name: "The Last Beacon", cols: 25, rows: 19, seed: 7451, loops: 0.07,
     tidePeak: 0.54, tidePeriod: 64, gatePairs: 4, shards: 5, inkPots: 4, // highest, fastest sea
     lesson: "Every gate, every shard, one rising sea. Keep the light.",
-    palette: { sky: "#2d1b33", floor: "#d3b58c", floorDark: "#a37f56", wall: "#4a2c44", wallTop: "#7a4a6d", water: "#5a3fb8" },
+    palette: { sky: "#2d1b33", floor: "#d3b58c", floorDark: "#a37f56", wall: "#2c2233", wallTop: "#8a6d7b", water: "#174b7a" },
   },
 ];
 
