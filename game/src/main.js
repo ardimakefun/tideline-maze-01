@@ -208,7 +208,8 @@ function collectAt(cell) {
         sfx.beaconOpen();
       } else {
         toast(`Shard ${state.shardsGot} of ${state.level.shards}`);
-        state.objective = `Gather ${state.level.shards - state.shardsGot} more shard(s), then reach the EXIT`;
+        const left = state.level.shards - state.shardsGot;
+        state.objective = `Gather ${left} more ${left === 1 ? "shard" : "shards"}, then reach the EXIT`;
       }
     }
   }
@@ -311,7 +312,8 @@ function update(dt) {
     collectAt(nowCell);
     if (nowCell === state.exit) {
       if (state.shardsGot >= state.level.shards) { finishLevel(); return; }
-      toast(`The beacon needs ${state.level.shards - state.shardsGot} more shard(s)`);
+      const need = state.level.shards - state.shardsGot;
+      toast(`The beacon needs ${need} more ${need === 1 ? "shard" : "shards"}`);
       sfx.denied();
     }
   }
@@ -384,10 +386,14 @@ canvas.addEventListener("click", (event) => {
 // --- screenshot staging: deterministic mid-run states, real renders ------
 function stageShot(name) {
   const stages = {
-    cover: { level: 2, tidePhase: 0.30, walk: 0.52, shards: 2, ink: 1 },
-    sluice: { level: 3, tidePhase: 0.38, walk: 0.44, shards: 2, ink: 1, swap: true },
-    chart: { level: 4, tidePhase: 0.26, walk: 0.68, shards: 3, ink: 2 },
-    beacon: { level: 5, tidePhase: 0.34, walk: 0.80, shards: 5, ink: 2 },
+    // Cover: beacon already lit, keeper on the final approach.
+    cover: { level: 2, tidePhase: 0.30, walk: 0.62, shards: 3, ink: 1, breath: 0.72 },
+    // Sluice: high water, breath spent wading, gates just swapped.
+    sluice: { level: 3, tidePhase: 0.44, walk: 0.44, shards: 2, ink: 1, swap: true, breath: 0.35 },
+    // Chart: ebbing tide, most of the map drawn in.
+    chart: { level: 4, tidePhase: 0.72, walk: 0.68, shards: 3, ink: 2, breath: 0.86 },
+    // Beacon: the finish card over the last maze, chart nearly full.
+    beacon: { level: 5, tidePhase: 0.34, walk: 0.97, shards: 5, ink: 2, breath: 0.64, finish: true },
   };
   const stage = stages[name] || stages.cover;
   startLevel(stage.level, false);
@@ -408,18 +414,26 @@ function stageShot(name) {
   state.time = upto * 2.6 + 23;
   state.route = findRoute(state.maze, playerCell(), state.exit, state.gatesOpen, state.level.tidePeak * 0.6);
   state.routeTarget = state.exit;
-  state.shards.slice(0, stage.shards).forEach((s) => { s.got = true; s.cell.explored = true; });
+  state.shards.slice(0, stage.shards).forEach((s) => { s.got = true; });
   state.shardsGot = Math.min(stage.shards, state.level.shards);
   state.inkPots.slice(0, stage.ink).forEach((p) => { p.got = true; });
   state.sightRadius = 2.6 + stage.ink * 0.7;
-  state.lanterns.forEach((lamp, i) => { if (i < 2) { lamp.lit = true; lamp.cell.explored = true; } });
+  state.lanterns.forEach((lamp) => { if (lamp.cell.explored) lamp.lit = true; });
+  state.breath.value = stage.breath ?? 1;
   state.tide.phase = stage.tidePhase;
   advanceTide(state.tide, 0);
+  const left = state.level.shards - state.shardsGot;
   state.objective = state.shardsGot >= state.level.shards
     ? "The beacon is LIT — reach the EXIT before the peak"
-    : `Gather ${state.level.shards - state.shardsGot} more shard(s), then reach the EXIT`;
+    : `Gather ${left} more ${left === 1 ? "shard" : "shards"}, then reach the EXIT`;
   revealAround(state.player.x, state.player.y);
   state.phase = "play";
+  if (stage.finish) {
+    state.player.x = state.exit.x + 0.5;
+    state.player.y = state.exit.y + 0.5;
+    revealAround(state.player.x, state.player.y);
+    finishLevel();
+  }
   toast(stage.swap ? "Sluice gates swapped — A ⇄ B" : "Tide rising — keep to high ground", 60000);
 }
 
