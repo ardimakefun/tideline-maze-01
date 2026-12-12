@@ -1,15 +1,37 @@
-/* Tideline stage: one fixed 1280x800 canvas, letterboxed on any desktop. */
+/* FOLDWARD stage: the garden canvas centred on a deep-green page, one
+   quiet controls line beneath it. The game itself is all canvas. */
+
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: #07131d; height: 100%; overflow: hidden; }
-body {
-  display: flex; align-items: center; justify-content: center;
-  font-family: Georgia, "Times New Roman", serif; color: #d9e8dd;
-  background: radial-gradient(1200px 700px at 50% 38%, #123044 0%, #07131d 68%);
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: radial-gradient(1200px 700px at 50% 30%, #2e5d3a 0%, #173d22 55%, #0d2817 100%);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-#stage { position: relative; width: min(100vw, 160vh); }
+
+#stage {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px;
+}
+
 #game {
-  display: block; width: 100%; height: auto; border-radius: 10px;
-  box-shadow: 0 24px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(148,197,184,.25);
-  cursor: crosshair; background: #0b2233;
+  width: min(1280px, 98vw);
+  height: auto;
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5), 0 4px 14px rgba(0, 0, 0, 0.4);
+  background: #bfe8c8;
 }
-#fallback { position: absolute; left: -9999px; }
+
+#controls {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 14.5px;
+  letter-spacing: 0.02em;
+  text-align: center;
+}
