@@ -186,13 +186,18 @@ function drawRoute(ctx, state, geo) {
   ctx.beginPath();
   const start = { x: geo.x + state.player.x * geo.cell, y: geo.y + state.player.y * geo.cell };
   ctx.moveTo(start.x, start.y);
+  // The charted line stops at the edge of what you have explored: beyond
+  // the lantern's chart you navigate by the beacon light, not by GPS.
+  let lastCharted = state.route[0];
   for (const cell of state.route.slice(1)) {
+    if (!cell.explored) break;
     const c = cellCenter(geo, cell);
     ctx.lineTo(c.x, c.y);
+    lastCharted = cell;
   }
   ctx.stroke();
   ctx.setLineDash([]);
-  const end = cellCenter(geo, state.route[state.route.length - 1]);
+  const end = cellCenter(geo, lastCharted);
   ctx.fillStyle = "#ffd678";
   ctx.beginPath(); ctx.arc(end.x, end.y, 5, 0, Math.PI * 2); ctx.fill();
 }
@@ -445,7 +450,7 @@ function drawRail(ctx, state, t) {
   ctx.textAlign = "left";
   ctx.font = "italic 13.5px Georgia, serif";
   ctx.fillStyle = "#9fc6bd";
-  ctx.fillText("fills in as you walk · fog hides the rest", x + 18, VIEW.boardY + 52);
+  ctx.fillText("your lantern draws it as you walk", x + 18, VIEW.boardY + 52);
 
   // Minimap: only explored cells are charted; water and gates stay live.
   const mapX = x + 18, mapY = VIEW.boardY + 66, mapW = w - 36;
@@ -555,7 +560,9 @@ function drawCard(ctx, title, lines, accent) {
   ctx.fillStyle = "rgba(4,16,25,0.55)";
   ctx.fillRect(0, VIEW.hudH, VIEW.w, VIEW.h - VIEW.hudH);
   const w = 620, h = 120 + lines.length * 34;
-  const x = (VIEW.w - w) / 2, y = (VIEW.h - h) / 2 + 30;
+  // Centre cards over the board only, never over the chart rail.
+  const centreX = VIEW.boardX + VIEW.boardW / 2;
+  const x = centreX - w / 2, y = (VIEW.h - h) / 2 + 30;
   ctx.fillStyle = "#0d2a3a";
   roundRect(ctx, x, y, w, h, 18); ctx.fill();
   ctx.strokeStyle = accent; ctx.lineWidth = 3;
@@ -563,10 +570,10 @@ function drawCard(ctx, title, lines, accent) {
   ctx.textAlign = "center";
   ctx.fillStyle = "#f7efda";
   ctx.font = "bold 40px Georgia, serif";
-  ctx.fillText(title, VIEW.w / 2, y + 58);
+  ctx.fillText(title, centreX, y + 58);
   ctx.font = "19px Georgia, serif";
   ctx.fillStyle = "#cfe4da";
-  lines.forEach((line, i) => ctx.fillText(line, VIEW.w / 2, y + 104 + i * 34));
+  lines.forEach((line, i) => ctx.fillText(line, centreX, y + 104 + i * 34));
   ctx.textAlign = "left";
 }
 
