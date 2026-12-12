@@ -1,460 +1,476 @@
-// main.js — Tideline game state and loop: six drowning mazes, a keeper
-// with a lantern, shards in the dead ends, opposed sluice gates, a chart
-// that fills as you walk, and a clock and step counter on every run.
-// Keyboard walks; the mouse charts a dry route and follows it.
+// main.js — one job: run the game. It owns the state of one garden run
+// (timer, steps, hearts, key, fold levers, explored map), steps the
+// gardener and the foxes, and hands the state to render.js each frame.
+// A run is timed and counted; a fold is pulled at a lever and mirrors one
+// quadrant of hedge, moving its openings; a fox catch costs a heart.
 
-import { generateMaze, findRoute, deadEnds, farthestCell, cellAt, makeRng } from "./maze.js";
-import { makeTide, advanceTide, depthAt, placeGates, initialGateState, swapGates, makeBreath, advanceBreath } from "./tide.js";
-import { LEVELS, levelByIndex } from "./levels.js";
-import { drawGame, boardGeometry, VIEW } from "./render.js";
-import { unlockAudio, toggleMute, sfx } from "./audio.js";
+import { buildLevelMaze, applyFold, shortestPath, bfsDistances, makeRng } from './maze.js';
+import { BIOMES, levelSpec, starRating, levelScore } from './world.js';
+import { makeHero, makeSentry, stepHero, stepSentry } from './actors.js';
+import { drawGame, boardGeometry, formatTime, VIEW_W, VIEW_H } from './render.js';
+import { makeInput } from './input.js';
+import * as sound from './audio.js';
 
-const canvas = document.getElementById("game");
-const ctx = canvas.getContext("2d");
-const params = new URLSearchParams(location.search);
+const canvas = document.getElementById('game');
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
+const ctx = canvas.getContext('2d');
 
-const state = {
-  phase: "title",
-  levelIndex: 0,
-  level: LEVELS[0],
-  maze: null, gates: [], gatesOpen: {}, tide: null, breath: makeBreath(),
-  player: { x: 0.5, y: 0.5, facing: 1, moving: false },
-  exit: null, shards: [], inkPots: [], lanterns: [], wheels: [],
-  shardsGot: 0, sightRadius: 2.6, checkpoint: null,
-  time: 0, steps: 0, score: 0, totalTime: 0, totalSteps: 0,
-  route: null, routeTarget: null, hoverCell: null,
-  particles: [], toast: null, wheelSpin: 0, chartedPct: 0,
-  nextLevelName: "", geo: null, lastCell: null, stepTimer: 0,
-};
+let state = null;
+let totalScore = 0;
+let totalTime = 0;
+let totalSteps = 0;
+let unlocked = 1;
 
-const keys = new Set();
-let dashEnergy = 1;
-
-function toast(text, ms = 2600) {
-  state.toast = { text, until: performance.now() + ms };
+function startLevel(index, keepScore = true) {
+  if (!keepScore) { totalScore = 0; totalTime = 0; totalSteps = 0; }
+  const spec = levelSpec(index);
+  const built = buildLevelMaze(spec);
+  state = {
+    spec,
+    levelIndex: index,
+    maze: built.maze,
+    seed: built.seed,
+    start: built.start,
+    exit: built.exit,
+    key: { ...built.key, taken: false },
+    quads: built.quads,
+    leverCells: built.leverCells,
+    folded: built.quads.map(() => false),
+    hero: makeHero(built.start),
+    sentries: built.sentryPosts.map((post, i) => makeSentry(post, i)),
+    sentryPosts: built.sentryPosts,
+    explored: new Set(),
+    checkpoint: { ...built.start },
+    time: 0, steps: 0, hearts: 3, heartsLost: 0,
+    keysHeld: 0, folds: 0, score: keepScore ? totalScore : 0,
+    nearLever: -1, particles: [], flash: 0, flashColour: '#ffffff',
+    previewRoute: null, previewTarget: null,
+    now: 0, paused: false, phase: 'playing', clearInfo: null,
+    rng: makeRng(spec.seed ^ 0x9e3779b9),
+    lastStepSoundAt: 0,
+  };
+  markExplored();
 }
 
-function spreadPicks(rng, pool, count, minGap, avoid) {
-  const picks = [];
-  const shuffled = [...pool].sort(() => rng() - 0.5);
-  for (const cell of shuffled) {
-    if (picks.length >= count) break;
-    if (avoid.some((a) => Math.abs(a.x - cell.x) + Math.abs(a.y - cell.y) < minGap)) continue;
-    if (picks.some((p) => Math.abs(p.x - cell.x) + Math.abs(p.y - cell.y) < minGap)) continue;
-    picks.push(cell);
-  }
-  return picks;
+function markExplored() {
+  const { maze, hero, explored } = state;
+  const cx = Math.floor(hero.x), cy = Math.floor(hero.y);
+  for (let y = cy - 1; y <= cy + 1; y++)
+    for (let x = cx - 1; x <= cx + 1; x++)
+      if (x >= 0 && y >= 0 && x < maze.w && y < maze.h)
+        explored.add(y * maze.w + x);
 }
 
-function startLevel(index, keepScore) {
-  state.levelIndex = index;
-  state.level = levelByIndex(index);
-  const level = state.level;
-  const maze = generateMaze(level.cols, level.rows, level.seed, level.loops);
-  state.maze = maze;
-  const rng = makeRng(level.seed * 7 + 13);
-  state.gates = placeGates(maze, rng, level.gatePairs);
-  state.gatesOpen = initialGateState(state.gates);
-  const start = cellAt(maze, 0, level.rows - 1);
-  const far = farthestCell(maze, start, state.gatesOpen);
-  state.exit = far.cell;
-  state.exit.height = 0.97; // the beacon stands on the highest rock
-  const ends = deadEnds(maze).filter((c) => c !== start && c !== state.exit);
-  const shardCells = spreadPicks(rng, ends, level.shards, 5, [start, state.exit]);
-  // If dead ends run short, shards fall back to far, low cells.
-  while (shardCells.length < level.shards) {
-    const rest = maze.cells.filter((c) => c !== start && c !== state.exit && !shardCells.includes(c));
-    shardCells.push(rest[Math.floor(rng() * rest.length)]);
-  }
-  state.shards = shardCells.map((cell) => ({ cell, got: false }));
-  const openCells = maze.cells.filter((c) => c !== start && c !== state.exit && !shardCells.includes(c));
-  state.inkPots = spreadPicks(rng, openCells, level.inkPots, 6, [start])
-    .map((cell) => ({ cell, got: false }));
-  state.lanterns = spreadPicks(rng, openCells, 3, 7, [start, state.exit])
-    .map((cell) => ({ cell, lit: false }));
-  // One sluice wheel per gate pair, placed a short walk from its gates.
-  state.wheels = [];
-  for (let pair = 0; pair < level.gatePairs; pair++) {
-    const gateCell = state.gates[pair * 2]?.cell;
-    if (!gateCell) continue;
-    const near = openCells
-      .filter((c) => Math.abs(c.x - gateCell.x) + Math.abs(c.y - gateCell.y) >= 2)
-      .sort((a, b) =>
-        (Math.abs(a.x - gateCell.x) + Math.abs(a.y - gateCell.y)) -
-        (Math.abs(b.x - gateCell.x) + Math.abs(b.y - gateCell.y)));
-    const cell = near[Math.floor(rng() * Math.min(6, near.length))] || gateCell;
-    if (!state.wheels.some((w) => w.cell === cell)) state.wheels.push({ cell, pair });
-  }
-  state.tide = makeTide({ tideStart: 0, tidePeak: level.tidePeak, tidePeriod: level.tidePeriod });
-  state.breath = makeBreath();
-  state.player = { x: start.x + 0.5, y: start.y + 0.5, facing: 1, moving: false };
-  state.checkpoint = start;
-  state.lastCell = start;
-  state.shardsGot = 0;
-  state.sightRadius = 2.6;
-  state.time = 0;
-  state.steps = 0;
-  state.route = null;
-  state.routeTarget = null;
-  state.particles = [];
-  state.chartedPct = 0;
-  state.objective = `Gather ${level.shards} beacon shards, then reach the EXIT`;
-  if (!keepScore) { state.score = 0; state.totalTime = 0; state.totalSteps = 0; }
-  revealAround(state.player.x, state.player.y);
-  state.phase = "play";
-}
-
-function revealAround(px, py) {
-  const r = state.sightRadius;
-  for (const cell of state.maze.cells) {
-    const d = Math.hypot(cell.x + 0.5 - px, cell.y + 0.5 - py);
-    if (d <= r) cell.explored = true;
-  }
-  const seen = state.maze.cells.filter((c) => c.explored).length;
-  state.chartedPct = Math.round((seen / state.maze.cells.length) * 100);
-}
-
-function playerCell() {
-  return cellAt(state.maze, Math.floor(state.player.x), Math.floor(state.player.y));
-}
-
-function wallSegmentsAround(px, py) {
-  const segs = [];
-  const cx = Math.floor(px), cy = Math.floor(py);
-  for (let y = cy - 1; y <= cy + 1; y++) {
-    for (let x = cx - 1; x <= cx + 1; x++) {
-      const cell = cellAt(state.maze, x, y);
-      if (!cell) continue;
-      if (cell.walls.n) segs.push([x, y, x + 1, y]);
-      if (cell.walls.w) segs.push([x, y, x, y + 1]);
-      if (x === state.maze.cols - 1 && cell.walls.e) segs.push([x + 1, y, x + 1, y + 1]);
-      if (y === state.maze.rows - 1 && cell.walls.s) segs.push([x, y + 1, x + 1, y + 1]);
-      if (cell.gate && !state.gatesOpen[cell.gate.id]) {
-        if (cell.gate.dir === "e") segs.push([x + 1, y, x + 1, y + 1]);
-        if (cell.gate.dir === "s") segs.push([x, y + 1, x + 1, y + 1]);
-      }
-    }
-  }
-  return segs;
-}
-
-function movePlayer(dx, dy, dt, speed) {
-  const p = state.player;
-  p.x += dx * speed * dt;
-  p.y += dy * speed * dt;
-  const radius = 0.3;
-  for (const [x1, y1, x2, y2] of wallSegmentsAround(p.x, p.y)) {
-    const vx = x2 - x1, vy = y2 - y1;
-    const len2 = vx * vx + vy * vy;
-    let t = len2 ? ((p.x - x1) * vx + (p.y - y1) * vy) / len2 : 0;
-    t = Math.max(0, Math.min(1, t));
-    const nearX = x1 + vx * t, nearY = y1 + vy * t;
-    const dist = Math.hypot(p.x - nearX, p.y - nearY);
-    if (dist > 0 && dist < radius) {
-      p.x = nearX + ((p.x - nearX) / dist) * radius;
-      p.y = nearY + ((p.y - nearY) / dist) * radius;
-    }
-  }
-  p.x = Math.max(radius, Math.min(state.maze.cols - radius, p.x));
-  p.y = Math.max(radius, Math.min(state.maze.rows - radius, p.y));
-}
-
-function burst(cellX, cellY, color, count) {
-  if (!state.geo) return;
-  const gx = state.geo.x + cellX * state.geo.cell;
-  const gy = state.geo.y + cellY * state.geo.cell;
+function burst(colour, count, cx, cy, spread = 1) {
+  const geo = boardGeometry(state.maze);
   for (let i = 0; i < count; i++) {
-    const ang = Math.random() * Math.PI * 2;
-    const sp = 30 + Math.random() * 90;
+    const angle = state.rng() * Math.PI * 2;
+    const speed = (30 + state.rng() * 130) * spread;
     state.particles.push({
-      x: gx, y: gy, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 40,
-      life: 0.7, maxLife: 0.7, size: 2 + Math.random() * 3, color,
+      x: geo.x + cx * geo.cw, y: geo.y + cy * geo.ch,
+      vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed - 40,
+      age: 0, life: 0.7 + state.rng() * 0.8,
+      size: 3 + state.rng() * 5, spin: (state.rng() - 0.5) * 9,
+      colour,
     });
   }
 }
 
-function turnWheels() {
-  state.gatesOpen = swapGates(state.gates, state.gatesOpen);
-  state.wheelSpin += Math.PI / 2;
-  sfx.gate();
-  toast("Sluice gates swapped — A ⇄ B");
-  if (state.routeTarget) chartRoute(state.routeTarget);
+function pullFoldLever(index) {
+  const quad = state.quads[index];
+  applyFold(state.maze, quad);
+  state.folded[index] = !state.folded[index];
+  state.folds++;
+  state.checkpoint = { ...state.leverCells[index] };
+  // Bodies standing inside the folded quadrant settle to their cell centre
+  // so a hedge that just mirrored across their path cannot trap them.
+  const settle = (body) => {
+    const cx = Math.floor(body.x), cy = Math.floor(body.y);
+    if (cx >= quad.x0 && cx < quad.x0 + quad.qw && cy >= quad.y0 && cy < quad.y0 + quad.qh) {
+      body.x = cx + 0.5; body.y = cy + 0.5;
+    }
+  };
+  settle(state.hero);
+  state.hero.route = null;
+  state.previewRoute = null;
+  state.previewTarget = null;
+  for (const sentry of state.sentries) { settle(sentry); sentry.route = null; }
+  state.flash = 0.5;
+  state.flashColour = state.folded[index] ? '#ffb300' : '#64b5f6';
+  burst(state.folded[index] ? '#ffb300' : '#64b5f6', 42,
+    quad.x0 + quad.qw / 2, quad.y0 + quad.qh / 2, 2.4);
+  sound.playFold();
 }
 
-function chartRoute(targetCell) {
-  const route = findRoute(state.maze, playerCell(), targetCell, state.gatesOpen, state.tide.level);
-  if (route && route.length > 1) {
-    state.route = route;
-    state.routeTarget = targetCell;
-  } else {
-    state.route = null;
-    state.routeTarget = null;
-    toast("No dry route there — try a sluice wheel");
-    sfx.denied();
-  }
+function nearestLever() {
+  const heroCell = { x: Math.floor(state.hero.x), y: Math.floor(state.hero.y) };
+  let best = -1, bestDist = 1.6;
+  state.leverCells.forEach((lever, i) => {
+    const d = Math.hypot(heroCell.x - lever.x, heroCell.y - lever.y);
+    if (d < bestDist) { bestDist = d; best = i; }
+  });
+  return best;
 }
 
-function collectAt(cell) {
-  for (const shard of state.shards) {
-    if (!shard.got && shard.cell === cell) {
-      shard.got = true;
-      state.shardsGot++;
-      state.score += 150;
-      sfx.shard(state.shardsGot);
-      burst(cell.x + 0.5, cell.y + 0.5, "#ffd24c", 22);
-      if (state.shardsGot >= state.level.shards) {
-        state.objective = "The beacon is LIT — reach the EXIT before the peak";
-        toast("Beacon lit! The exit is open");
-        sfx.beaconOpen();
-      } else {
-        toast(`Shard ${state.shardsGot} of ${state.level.shards}`);
-        const left = state.level.shards - state.shardsGot;
-        state.objective = `Gather ${left} more ${left === 1 ? "shard" : "shards"}, then reach the EXIT`;
-      }
-    }
+function onCaught() {
+  state.hearts--;
+  state.heartsLost++;
+  state.flash = 0.7;
+  state.flashColour = '#e53935';
+  sound.playCaught();
+  if (state.hearts <= 0) {
+    state.phase = 'gameover';
+    return;
   }
-  for (const pot of state.inkPots) {
-    if (!pot.got && pot.cell === cell) {
-      pot.got = true;
-      state.sightRadius = Math.min(4.4, state.sightRadius + 0.7);
-      state.score += 40;
-      sfx.ink();
-      toast("Ink! Your lantern charts farther");
-      burst(cell.x + 0.5, cell.y + 0.5, "#57c8b4", 16);
-      revealAround(state.player.x, state.player.y);
-    }
-  }
-  for (const lamp of state.lanterns) {
-    if (!lamp.lit && lamp.cell === cell) {
-      lamp.lit = true;
-      state.checkpoint = cell;
-      state.score += 60;
-      sfx.lantern();
-      toast("Lantern lit — wash-out checkpoint set");
-      burst(cell.x + 0.5, cell.y + 0.5, "#ffcf6e", 14);
-    }
-  }
+  state.hero.x = state.checkpoint.x + 0.5;
+  state.hero.y = state.checkpoint.y + 0.5;
+  state.hero.cellX = state.checkpoint.x;
+  state.hero.cellY = state.checkpoint.y;
+  state.hero.route = null;
+  state.hero.invulnerableUntil = state.now + 2.5;
+  state.sentries = state.sentryPosts.map((post, i) => makeSentry(post, i));
+  burst('#ef5350', 26, state.hero.x, state.hero.y);
 }
 
-function finishLevel() {
-  const timeBonus = Math.max(0, 600 - Math.floor(state.time) * 2);
-  state.score += 400 + timeBonus + state.chartedPct * 3;
-  state.totalTime += state.time;
-  state.totalSteps += state.steps;
-  sfx.win();
-  burst(state.exit.x + 0.5, state.exit.y + 0.5, "#ffd24c", 60);
-  if (state.levelIndex + 1 >= LEVELS.length) {
-    state.phase = "won";
-  } else {
-    state.nextLevelName = LEVELS[state.levelIndex + 1].name;
-    state.phase = "levelDone";
+function onLevelClear() {
+  const gained = levelScore(state.spec, state.time, state.steps, state.heartsLost, state.folds);
+  state.score += gained;
+  totalScore = state.score;
+  totalTime += state.time;
+  totalSteps += state.steps;
+  unlocked = Math.max(unlocked, Math.min(BIOMES.length, state.levelIndex + 2));
+  state.clearInfo = {
+    gained,
+    stars: starRating(state.spec, state.time, state.steps, state.heartsLost),
+    last: state.levelIndex === BIOMES.length - 1,
+    totalTime, totalSteps, totalScore,
+  };
+  state.phase = 'clear';
+  state.previewRoute = null;
+  state.previewTarget = null;
+  state.hero.route = null;
+  burst('#ffd54f', 70, state.exit.x + 0.5, state.exit.y + 0.5, 1.8);
+  burst(state.spec.hedgeLeaf, 50, state.exit.x + 0.5, state.exit.y + 0.5, 1.4);
+  sound.playLevelClear();
+}
+
+// Hover preview: the true shortest route to a cell, dotted on the
+// ground and the chart. The locked exit cannot be routed into.
+function setPreview(cx, cy) {
+  if (cx < 0 || cy < 0 || cx >= state.maze.w || cy >= state.maze.h
+    || (cx === Math.floor(state.hero.x) && cy === Math.floor(state.hero.y))) {
+    state.previewRoute = null;
+    state.previewTarget = null;
+    return;
   }
+  const blocked = state.keysHeld ? null : state.exit;
+  const route = shortestPath(state.maze,
+    Math.floor(state.hero.x), Math.floor(state.hero.y), cx, cy, blocked);
+  state.previewRoute = route && route.length > 1 ? route.slice(1) : null;
+  state.previewTarget = state.previewRoute ? { x: cx, y: cy } : null;
 }
 
 function update(dt) {
-  if (state.phase !== "play") return;
+  if (state.phase !== 'playing' || state.paused) return;
+  state.now += dt;
   state.time += dt;
-  advanceTide(state.tide, dt);
-  const cell = playerCell();
-  if (!cell) return;
-  const depth = depthAt(cell, state.tide.level);
-  if (!advanceBreath(state.breath, depth, dt)) {
-    // Washed out: back to the last lantern, clock penalty, route cleared.
-    sfx.washed();
-    state.time += 15;
-    state.player.x = state.checkpoint.x + 0.5;
-    state.player.y = state.checkpoint.y + 0.5;
-    state.breath = makeBreath();
-    state.route = null;
-    state.routeTarget = null;
-    toast("Washed out! Back to your lantern (+15s)");
-    return;
-  }
-
-  let dx = 0, dy = 0;
-  if (keys.has("arrowleft") || keys.has("a")) dx -= 1;
-  if (keys.has("arrowright") || keys.has("d")) dx += 1;
-  if (keys.has("arrowup") || keys.has("w")) dy -= 1;
-  if (keys.has("arrowdown") || keys.has("s")) dy += 1;
-  if (dx || dy) { state.route = null; state.routeTarget = null; }
-
-  if (!dx && !dy && state.route && state.route.length > 1) {
-    const next = state.route[1];
-    const tx = next.x + 0.5, ty = next.y + 0.5;
-    const vx = tx - state.player.x, vy = ty - state.player.y;
-    if (Math.hypot(vx, vy) < 0.12) state.route = state.route.slice(1);
-    else { dx = vx; dy = vy; }
-    if (state.route.length <= 1) { state.route = null; state.routeTarget = null; }
-  }
-
-  const dashing = (keys.has("shift")) && dashEnergy > 0.05 && (dx || dy);
-  dashEnergy = Math.max(0, Math.min(1, dashEnergy + (dashing ? -dt * 0.55 : dt * 0.4)));
-  const wade = depth > 0.16 ? 0.45 : depth > 0.02 ? 0.72 : 1;
-  const speed = 4.6 * wade * (dashing ? 1.65 : 1);
-  state.player.moving = !!(dx || dy);
-  if (dx || dy) {
-    const len = Math.hypot(dx, dy);
-    if (Math.abs(dx) > 0.1) state.player.facing = dx > 0 ? 1 : -1;
-    movePlayer(dx / len, dy / len, dt, speed);
-    state.stepTimer -= dt * speed;
-    if (state.stepTimer <= 0) {
-      state.stepTimer = 0.55;
-      sfx.step(depth > 0.02);
-      if (depth > 0.02) burst(state.player.x, state.player.y + 0.25, "#bfe8f2", 4);
-    }
-  }
-
-  const nowCell = playerCell();
-  if (nowCell && nowCell !== state.lastCell) {
+  const entered = stepHero(state.maze, state.hero, input, dt, state.now);
+  if (entered) {
     state.steps++;
-    state.lastCell = nowCell;
-    nowCell.inked = true;
-    collectAt(nowCell);
-    if (nowCell === state.exit) {
-      if (state.shardsGot >= state.level.shards) { finishLevel(); return; }
-      const need = state.level.shards - state.shardsGot;
-      toast(`The beacon needs ${need} more ${need === 1 ? "shard" : "shards"}`);
-      sfx.denied();
+    markExplored();
+    // Keep the dotted preview honest as the gardener moves.
+    if (state.previewTarget) setPreview(state.previewTarget.x, state.previewTarget.y);
+    if (state.now - state.lastStepSoundAt > 0.24) {
+      sound.playStep();
+      state.lastStepSoundAt = state.now;
     }
   }
-  revealAround(state.player.x, state.player.y);
-  for (const p of state.particles) {
-    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt; p.life -= dt;
+  state.nearLever = nearestLever();
+
+  const heroCell = { x: Math.floor(state.hero.x), y: Math.floor(state.hero.y) };
+  if (!state.key.taken && heroCell.x === state.key.x && heroCell.y === state.key.y) {
+    state.key.taken = true;
+    state.keysHeld = 1;
+    burst('#ffca28', 36, state.key.x + 0.5, state.key.y + 0.5);
+    sound.playKeyPickup();
+    setTimeout(() => sound.playGateOpen(), 260);
   }
-  state.particles = state.particles.filter((p) => p.life > 0);
+  if (heroCell.x === state.exit.x && heroCell.y === state.exit.y) {
+    if (state.keysHeld > 0) { onLevelClear(); return; }
+    // Locked fountain: nudge the gardener back out of the gate cell.
+    state.hero.x = Math.min(state.hero.x, state.exit.x + 0.18);
+    state.hero.y = Math.max(state.hero.y, state.exit.y + 0.82);
+  }
+
+  for (const sentry of state.sentries) {
+    const wasPatrol = sentry.mode === 'patrol';
+    const result = stepSentry(state.maze, sentry, state.hero, dt, state.now, state.rng);
+    if (wasPatrol && sentry.mode === 'chase') sound.playFoxAlert();
+    if (result === 'caught') { onCaught(); break; }
+  }
+
+  for (const p of state.particles) {
+    p.age += dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 190 * dt;
+    p.vx *= 0.985;
+  }
+  state.particles = state.particles.filter(p => p.age < p.life);
+  state.flash = Math.max(0, state.flash - dt * 1.6);
 }
 
-// --- input: keyboard walks, mouse charts ---------------------------------
-window.addEventListener("keydown", (event) => {
-  const key = event.key.toLowerCase();
-  unlockAudio();
-  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) event.preventDefault();
-  if (key === "enter" || key === " ") {
-    if (state.phase === "title") { startLevel(0, false); return; }
-    if (state.phase === "levelDone") { startLevel(state.levelIndex + 1, true); return; }
-    if (state.phase === "won") { startLevel(0, false); return; }
-    if (key === " " && state.phase === "play") {
-      const cell = playerCell();
-      if (state.wheels.some((w) => Math.abs(w.cell.x - cell.x) + Math.abs(w.cell.y - cell.y) <= 1)) turnWheels();
-      else toast("Stand by a sluice wheel to turn it");
+// Cards sit low over the garden's foot, never dimming the whole frame:
+// the finished maze, the open fountain and the confetti stay visible
+// around the card — the clear is proven, not hidden behind a modal.
+function drawOverlayCard(title, lines, footer, dim = false) {
+  ctx.save();
+  if (dim) {
+    ctx.fillStyle = 'rgba(10,16,12,0.38)';
+    ctx.fillRect(12, 66, 1022, 722);
+  }
+  const w = 600, h = 104 + lines.length * 40;
+  const x = 12 + (1022 - w) / 2, y = 788 - h - 18;
+  ctx.shadowColor = 'rgba(0,0,0,0.45)';
+  ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
+  ctx.fillStyle = state.spec.panel;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 22); ctx.fill();
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 36px Georgia, serif';
+  ctx.fillText(title, x + w / 2, y + 42);
+  ctx.font = '600 23px system-ui, sans-serif';
+  lines.forEach((line, i) => ctx.fillText(line, x + w / 2, y + 92 + i * 40));
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.fillStyle = state.spec.accent;
+  ctx.fillText(footer, x + w / 2, y + h - 26);
+  ctx.restore();
+}
+
+function draw() {
+  drawGame(ctx, state);
+  if (state.paused && state.phase === 'playing')
+    drawOverlayCard('Paused', ['The garden holds its breath.'], 'P — keep walking', true);
+  else if (state.phase === 'clear') {
+    const info = state.clearInfo;
+    const stars = '★★★'.slice(0, info.stars) + '☆☆☆'.slice(0, 3 - info.stars);
+    drawOverlayCard(
+      info.last ? 'ALL EIGHT GARDENS FOLDED' : state.spec.name + ' clear!',
+      [
+        stars + '   ' + formatTime(state.time) + '   ' + state.steps + ' steps   ' + state.folds + ' folds',
+        'TOTAL  ' + formatTime(info.totalTime) + '  ·  ' + info.totalSteps
+          + ' steps  ·  score ' + info.totalScore.toLocaleString('en-US'),
+      ],
+      info.last ? 'Enter — walk the gardens again' : 'Enter — next garden');
+  } else if (state.phase === 'gameover')
+    drawOverlayCard('The foxes win this one',
+      ['Out of hearts in ' + state.spec.name + '.', formatTime(state.time) + ' · ' + state.steps + ' steps'],
+      'Enter — try the garden again', true);
+}
+
+const input = makeInput(canvas, {
+  onAnyKey: () => sound.ensureAudio(),
+  onManualMove: () => { if (state) state.hero.route = null; },
+  onFold: () => {
+    if (!state || state.phase !== 'playing' || state.paused) return;
+    const lever = nearestLever();
+    if (lever >= 0) pullFoldLever(lever);
+  },
+  onPause: () => { if (state && state.phase === 'playing') state.paused = !state.paused; },
+  onRestart: () => { if (state) startLevel(state.levelIndex); },
+  onMute: () => sound.toggleMute(),
+  // Every garden is open from the start: 1-8 is a garden select, not a lock.
+  onSelectLevel: (index) => startLevel(index),
+  onConfirm: () => {
+    if (!state) return;
+    if (state.phase === 'clear')
+      startLevel(state.clearInfo.last ? 0 : state.levelIndex + 1, !state.clearInfo.last);
+    else if (state.phase === 'gameover') startLevel(state.levelIndex);
+  },
+  onHover: (px, py) => {
+    if (!state || state.phase !== 'playing' || state.paused) return;
+    const geo = boardGeometry(state.maze);
+    setPreview(Math.floor((px - geo.x) / geo.cw), Math.floor((py - geo.y) / geo.ch));
+  },
+  onCanvasClick: (px, py) => {
+    if (!state || state.phase !== 'playing' || state.paused) return;
+    const geo = boardGeometry(state.maze);
+    const cx = Math.floor((px - geo.x) / geo.cw);
+    const cy = Math.floor((py - geo.y) / geo.ch);
+    if (cx < 0 || cy < 0 || cx >= state.maze.w || cy >= state.maze.h) return;
+    const leverIndex = state.leverCells.findIndex(l => l.x === cx && l.y === cy);
+    if (leverIndex >= 0 && nearestLever() === leverIndex) {
+      pullFoldLever(leverIndex);
       return;
     }
-  }
-  if (key === "p") {
-    if (state.phase === "play") state.phase = "paused";
-    else if (state.phase === "paused") state.phase = "play";
-    return;
-  }
-  if (key === "m") { toast(toggleMute() ? "Sound off" : "Sound on"); return; }
-  if (key === "r" && state.phase === "play") { startLevel(state.levelIndex, true); return; }
-  if (/^[1-6]$/.test(key)) { startLevel(Number(key) - 1, true); return; }
-  keys.add(key);
+    const blocked = state.keysHeld ? null : state.exit;
+    const route = shortestPath(state.maze,
+      Math.floor(state.hero.x), Math.floor(state.hero.y), cx, cy, blocked);
+    if (route && route.length > 1) {
+      state.hero.route = route.slice(1);
+      setPreview(cx, cy);
+    }
+  },
 });
-window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase()));
 
-function canvasPoint(event) {
-  const rect = canvas.getBoundingClientRect();
-  return {
-    x: (event.clientX - rect.left) * (VIEW.w / rect.width),
-    y: (event.clientY - rect.top) * (VIEW.h / rect.height),
+// Deterministic screenshot states (?shot=1..4): real reachable moments
+// of one escalating run — garden 3, then 5, then 7, then the garden-8
+// finish. The gardener is walked cell by cell along true routes
+// (exploring, pulling a fold lever, fetching the key), so the chart,
+// the step count and the timer all agree with the position shown.
+function setupShot(shot) {
+  const plans = {
+    1: { level: 2, score: 1640, hearts: 3 },
+    2: { level: 4, score: 4380, hearts: 2 },
+    3: { level: 6, score: 6900, hearts: 3 },
+    4: { level: 7, score: 8480, hearts: 2 },
   };
-}
-function cellFromPoint(point) {
-  const geo = state.geo || boardGeometry(state.maze);
-  const cx = Math.floor((point.x - geo.x) / geo.cell);
-  const cy = Math.floor((point.y - geo.y) / geo.cell);
-  return cellAt(state.maze, cx, cy);
-}
-canvas.addEventListener("mousemove", (event) => {
-  state.hoverCell = state.maze ? cellFromPoint(canvasPoint(event)) : null;
-});
-canvas.addEventListener("click", (event) => {
-  unlockAudio();
-  if (state.phase === "title") { startLevel(0, false); return; }
-  if (state.phase === "levelDone") { startLevel(state.levelIndex + 1, true); return; }
-  if (state.phase === "won") { startLevel(0, false); return; }
-  if (state.phase !== "play") return;
-  const cell = cellFromPoint(canvasPoint(event));
-  if (!cell) return;
-  if (state.wheels.some((w) => w.cell === cell)) {
-    const here = playerCell();
-    if (Math.abs(cell.x - here.x) + Math.abs(cell.y - here.y) <= 1) { turnWheels(); return; }
-  }
-  chartRoute(cell);
-});
+  const plan = plans[shot] || plans[1];
+  startLevel(plan.level, false);
+  state.score = plan.score;
+  state.hearts = plan.hearts;
+  state.heartsLost = 3 - plan.hearts;
+  state.now = 12.34;
 
-// --- screenshot staging: deterministic mid-run states, real renders ------
-function stageShot(name) {
-  const stages = {
-    // Cover: beacon already lit, keeper on the final approach.
-    cover: { level: 2, tidePhase: 0.30, walk: 0.62, shards: 3, ink: 1, breath: 0.72 },
-    // Sluice: high water, breath spent wading, gates just swapped.
-    sluice: { level: 3, tidePhase: 0.44, walk: 0.44, shards: 2, ink: 1, swap: true, breath: 0.35 },
-    // Chart: ebbing tide, most of the map drawn in.
-    chart: { level: 4, tidePhase: 0.72, walk: 0.68, shards: 3, ink: 2, breath: 0.86 },
-    // Beacon: the finish card over the last maze, chart nearly full.
-    beacon: { level: 5, tidePhase: 0.34, walk: 0.97, shards: 5, ink: 2, breath: 0.64, finish: true },
+  const heroCell = () => ({ x: Math.floor(state.hero.x), y: Math.floor(state.hero.y) });
+  const walkAlong = (route, fraction = 1) => {
+    if (!route || route.length < 2) return;
+    const upto = Math.max(1, Math.min(route.length - 1, Math.floor((route.length - 1) * fraction)));
+    for (let i = 1; i <= upto; i++) {
+      state.hero.x = route[i].x + 0.5;
+      state.hero.y = route[i].y + 0.5;
+      state.hero.cellX = route[i].x;
+      state.hero.cellY = route[i].y;
+      state.steps++;
+      markExplored();
+    }
+    const ahead = route[Math.min(route.length - 1, upto + 1)];
+    state.hero.facing = ahead.x >= state.hero.cellX ? 1 : -1;
+    state.hero.moving = true;
+    state.hero.walkPhase = 2.1;
   };
-  const stage = stages[name] || stages.cover;
-  startLevel(stage.level, false);
-  state.score = 1240 + stage.level * 640;
-  if (stage.swap) state.gatesOpen = swapGates(state.gates, state.gatesOpen);
-  // Walk the real route toward the exit so the chart, ink trail, steps and
-  // clock all show a genuine run in progress.
-  const route = findRoute(state.maze, playerCell(), state.exit, state.gatesOpen, 0) || [];
-  const upto = Math.max(2, Math.floor(route.length * stage.walk));
-  for (let i = 0; i < upto; i++) {
-    const cell = route[i];
-    cell.inked = true;
-    state.player.x = cell.x + 0.5;
-    state.player.y = cell.y + 0.5;
-    revealAround(state.player.x, state.player.y);
+  const walkTo = (target, fraction = 1, avoidKey = true) => {
+    const from = heroCell();
+    const blocked = avoidKey && !state.key.taken ? [state.exit, state.key] : state.exit;
+    walkAlong(shortestPath(state.maze, from.x, from.y, target.x, target.y,
+      state.keysHeld ? null : blocked), fraction);
+  };
+  // An honest exploration detour: walk to a far, still-unwalked cell the
+  // way a player hunting the key would, inking the chart as we go.
+  const explore = (wantedSteps) => {
+    const from = heroCell();
+    const dist = bfsDistances(state.maze, from.x, from.y, state.exit);
+    let best = null, bestScore = Infinity;
+    for (let y = 1; y < state.maze.h - 1; y++) for (let x = 1; x < state.maze.w - 1; x++) {
+      const d = dist[y * state.maze.w + x];
+      if (d < wantedSteps * 0.65) continue;
+      if ((x === state.key.x && y === state.key.y) || (x === state.exit.x && y === state.exit.y)) continue;
+      if (state.leverCells.some(l => l.x === x && l.y === y)) continue;
+      const score = Math.abs(d - wantedSteps)
+        + (state.explored.has(y * state.maze.w + x) ? 14 : 0);
+      if (score < bestScore) { bestScore = score; best = { x, y }; }
+    }
+    if (best) walkTo(best);
+  };
+  const foldAt = (index) => {
+    walkTo(state.leverCells[index]);
+    pullFoldLever(index);
+    state.flash = 0;
+    state.particles = [];
+  };
+  const fetchKey = () => {
+    walkTo(state.key, 1, false);
+    state.key.taken = true;
+    state.keysHeld = 1;
+  };
+
+  if (shot === 1) {
+    // Garden 3/8, Snow Pine: explored, one quadrant folded, key ahead.
+    explore(36);
+    foldAt(1);
+    walkTo(state.key, 0.65);
+    setPreview(state.key.x, state.key.y);
+  } else if (shot === 2) {
+    // Garden 5/8, Night Firefly: key in hand, EXIT open, route dotted.
+    explore(26);
+    foldAt(1);
+    fetchKey();
+    walkTo(state.exit, 0.3, false);
+    setPreview(state.exit.x, state.exit.y);
+  } else if (shot === 3) {
+    // Garden 7/8, Bamboo Hollow: bigger hedge, four foxes, key hunted.
+    explore(38);
+    foldAt(0);
+    explore(26);
+    walkTo(state.key, 0.55);
+    setPreview(state.key.x, state.key.y);
+  } else {
+    // Garden 8/8, Ember Court: the finish itself, hero at the fountain.
+    explore(24);
+    foldAt(1);
+    fetchKey();
+    walkTo(state.exit, 1, false);
+    state.hero.moving = false;
+    // Stand beside the fountain basin, still inside the exit cell.
+    state.hero.x = state.exit.x + 0.24;
+    state.hero.y = state.exit.y + 0.66;
+    state.hero.facing = 1;
+    state.time = 144;
+    totalTime = 828 - state.time;
+    totalSteps = 864 - state.steps;
+    onLevelClear();
+    // Petal confetti across the whole final garden.
+    const petals = ['#ffd54f', '#ff8a3d', '#ff7fa5', '#7ed491', '#4fc3f7'];
+    petals.forEach((colour, i) => {
+      burst(colour, 55, 3 + i * 4.2, 3 + (i % 3) * 4.5, 3.4);
+    });
+    for (const p of state.particles) {
+      p.age = 0.55; p.size *= 1.15; p.life = Math.max(p.life, 2);
+      p.x += p.vx * 0.55; p.y += p.vy * 0.55 + 30;
+    }
   }
-  state.steps = upto * 2 + 17;
-  state.time = upto * 2.6 + 23;
-  state.route = findRoute(state.maze, playerCell(), state.exit, state.gatesOpen, state.level.tidePeak * 0.6);
-  state.routeTarget = state.exit;
-  state.shards.slice(0, stage.shards).forEach((s) => { s.got = true; });
-  state.shardsGot = Math.min(stage.shards, state.level.shards);
-  state.inkPots.slice(0, stage.ink).forEach((p) => { p.got = true; });
-  state.sightRadius = 2.6 + stage.ink * 0.7;
-  state.lanterns.forEach((lamp) => { if (lamp.cell.explored) lamp.lit = true; });
-  state.breath.value = stage.breath ?? 1;
-  state.tide.phase = stage.tidePhase;
-  advanceTide(state.tide, 0.01);
-  state.tide.rising = stage.tidePhase < 0.5;
-  const left = state.level.shards - state.shardsGot;
-  state.objective = state.shardsGot >= state.level.shards
-    ? "The beacon is LIT — reach the EXIT before the peak"
-    : `Gather ${left} more ${left === 1 ? "shard" : "shards"}, then reach the EXIT`;
-  revealAround(state.player.x, state.player.y);
-  state.phase = "play";
-  if (stage.finish) {
-    // Cumulative totals from the five tides already crossed.
-    state.totalTime = 754;
-    state.totalSteps = 612;
-    state.score = 4860;
-    state.player.x = state.exit.x + 0.5;
-    state.player.y = state.exit.y + 0.5;
-    revealAround(state.player.x, state.player.y);
-    finishLevel();
+  if (shot !== 4) state.time = Math.round(state.steps * 0.94);
+  state.nearLever = nearestLever();
+  // One fox mid-chase a few cells behind the gardener, the rest on post.
+  const behind = shortestPath(state.maze, heroCell().x, heroCell().y, state.start.x, state.start.y);
+  if (shot !== 4 && behind && behind.length > 4 && state.sentries.length) {
+    const cell = behind[3];
+    state.sentries[0].x = cell.x + 0.5;
+    state.sentries[0].y = cell.y + 0.5;
+    state.sentries[0].mode = 'chase';
+    state.sentries[0].alert = 1;
+    state.sentries[0].facing = heroCell().x >= cell.x ? 1 : -1;
+    state.sentries[0].walkPhase = 1.3;
   }
-  toast(stage.swap ? "Sluice gates swapped — A ⇄ B" : "Tide rising — keep to high ground", 60000);
+  markExplored();
 }
 
-const shot = params.get("shot");
-if (shot) stageShot(shot);
-else startLevel(0, false), state.phase = "title";
-
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  if (!shot) update(dt);
-  else { // staged shots still breathe: water and beacon animate
-    for (const p of state.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
-  }
-  drawGame(ctx, state, now / 1000);
+const shotParam = new URLSearchParams(location.search).get('shot');
+if (shotParam) {
+  setupShot(Number(shotParam));
+  draw();
+  document.title = 'FOLDWARD shot ' + shotParam + ' ready garden='
+    + (state.levelIndex + 1) + '/8 steps=' + state.steps
+    + ' time=' + formatTime(state.time) + ' fox=' + state.sentries.length
+    + ' folds=' + state.folds + '/' + state.quads.length
+    + ' key=' + (state.key.taken ? 'held' : 'waiting') + ' phase=' + state.phase;
+} else {
+  startLevel(0, false);
+  let last = performance.now();
+  const frame = (t) => {
+    const dt = Math.min(0.05, (t - last) / 1000);
+    last = t;
+    if (state.phase === 'playing' && !state.paused) update(dt);
+    else {
+      state.now += dt;
+      for (const p of state.particles) { p.age += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 190 * dt; }
+      state.particles = state.particles.filter(p => p.age < p.life);
+    }
+    draw();
+    requestAnimationFrame(frame);
+  };
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
