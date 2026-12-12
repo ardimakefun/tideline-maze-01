@@ -1,12 +1,16 @@
-// maze.js — seeded maze generation, elevations, and route finding for Tideline.
-// A maze is a grid of cells; each cell knows its four walls. Extra loops are
-// knocked through so the tide and the sluice gates have alternate routes to
-// open and close, and every cell carries a height the flood respects.
+// maze.js — one job: generate a hedge maze, fold a quadrant of it, and
+// answer reachability questions. Pure logic, no canvas, no DOM: the same
+// module the game plays with is the module the headless tests import.
+//
+// Walls live on cell edges. vWall[y][c] is the vertical wall on boundary
+// column c (0..W) beside cell row y; hWall[r][x] is the horizontal wall on
+// boundary row r (0..H) above cell column x. A fold mirrors every wall
+// segment of one inset quadrant left-to-right inside that quadrant, so the
+// openings on the quadrant's rim move and the route through it changes.
 
-// Deterministic PRNG so a seed always builds the same drowning maze.
 export function makeRng(seed) {
   let s = (seed >>> 0) || 1;
-  return function rng() {
+  return function nextRandom() {
     s ^= s << 13; s >>>= 0;
     s ^= s >> 17;
     s ^= s << 5; s >>>= 0;
@@ -14,147 +18,243 @@ export function makeRng(seed) {
   };
 }
 
-export const DIRS = [
-  { dx: 0, dy: -1, wall: "n", opposite: "s" },
-  { dx: 1, dy: 0, wall: "e", opposite: "w" },
-  { dx: 0, dy: 1, wall: "s", opposite: "n" },
-  { dx: -1, dy: 0, wall: "w", opposite: "e" },
+export function hashCell(x, y, seed) {
+  let h = (seed ^ (x * 374761393) ^ (y * 668265263)) >>> 0;
+  h = (h ^ (h >> 13)) >>> 0;
+  h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >> 16)) >>> 0) / 4294967296;
+}
+
+const DIRS = [
+  { dx: 0, dy: -1, name: 'north' },
+  { dx: 1, dy: 0, name: 'east' },
+  { dx: 0, dy: 1, name: 'south' },
+  { dx: -1, dy: 0, name: 'west' },
 ];
 
-export function cellAt(maze, x, y) {
-  if (x < 0 || y < 0 || x >= maze.cols || y >= maze.rows) return null;
-  return maze.cells[y * maze.cols + x];
+export function wallBetween(maze, x, y, dx, dy) {
+  if (dx === 1) return maze.vWall[y][x + 1];
+  if (dx === -1) return maze.vWall[y][x];
+  if (dy === 1) return maze.hWall[y + 1][x];
+  return maze.hWall[y][x];
 }
 
-// Recursive-backtracker maze, then braid in loops, then lay a smooth
-// elevation field (low near the sluice mouths, high on the beacon ridge).
-export function generateMaze(cols, rows, seed, loopChance) {
-  const rng = makeRng(seed);
-  const cells = [];
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      cells.push({
-        x, y, visited: false, height: 0,
-        walls: { n: true, e: true, s: true, w: true },
-        gate: null, explored: false, inked: false, flood: 0,
-      });
-    }
-  }
-  const maze = { cols, rows, cells, seed };
-  const stack = [cells[0]];
-  cells[0].visited = true;
-  while (stack.length) {
-    const cur = stack[stack.length - 1];
-    const options = DIRS
-      .map((d) => ({ d, next: cellAt(maze, cur.x + d.dx, cur.y + d.dy) }))
-      .filter((o) => o.next && !o.next.visited);
-    if (!options.length) { stack.pop(); continue; }
-    const { d, next } = options[Math.floor(rng() * options.length)];
-    cur.walls[d.wall] = false;
-    next.walls[d.opposite] = false;
-    next.visited = true;
-    stack.push(next);
-  }
-  // Braid: remove some interior walls so a flooded corridor is a detour,
-  // not a dead stop. Dead ends that remain are where shards hide.
-  for (const cell of cells) {
-    for (const d of DIRS) {
-      const next = cellAt(maze, cell.x + d.dx, cell.y + d.dy);
-      if (next && cell.walls[d.wall] && rng() < loopChance) {
-        cell.walls[d.wall] = false;
-        next.walls[d.opposite] = false;
-      }
-    }
-  }
-  // Elevation: a few low basins (tide mouths) and a high ridge to the exit.
-  const basins = [];
-  const basinCount = 3 + Math.floor(rng() * 3);
-  for (let i = 0; i < basinCount; i++) {
-    basins.push({ x: rng() * cols, y: rng() * rows, r: 3 + rng() * 5 });
-  }
-  for (const cell of cells) {
-    let h = 0.52 + 0.4 * ((cell.x + cell.y) / (cols + rows));
-    let basinPull = 0;
-    for (const b of basins) {
-      const dist = Math.hypot(cell.x - b.x, cell.y - b.y);
-      basinPull = Math.max(basinPull, 0.48 * Math.exp(-(dist * dist) / (2 * b.r * b.r)));
-    }
-    h -= basinPull;
-    h += (rng() - 0.5) * 0.08;
-    cell.height = Math.max(0.02, Math.min(0.98, h));
-  }
-  return maze;
-}
-
-export function openNeighbours(maze, cell, gatesOpen) {
+export function openNeighbours(maze, x, y) {
   const out = [];
   for (const d of DIRS) {
-    if (cell.walls[d.wall]) continue;
-    const next = cellAt(maze, cell.x + d.dx, cell.y + d.dy);
-    if (!next) continue;
-    // A sluice gate sits on the shared edge; it blocks only while shut.
-    const gate = cell.gate && cell.gate.dir === d.wall ? cell.gate
-      : next.gate && next.gate.dir === d.opposite ? next.gate : null;
-    if (gate && !gatesOpen[gate.id]) continue;
-    out.push(next);
+    const nx = x + d.dx, ny = y + d.dy;
+    if (nx < 0 || ny < 0 || nx >= maze.w || ny >= maze.h) continue;
+    if (!wallBetween(maze, x, y, d.dx, d.dy)) out.push({ x: nx, y: ny });
   }
   return out;
 }
 
-// Breadth-first route that prefers dry, high ground: flooded cells cost
-// extra, so the charted line visibly bends away from the water.
-export function findRoute(maze, from, to, gatesOpen, tideLevel) {
-  const key = (c) => c.y * maze.cols + c.x;
-  const cost = new Map([[key(from), 0]]);
-  const cameFrom = new Map();
-  const queue = [{ cell: from, cost: 0 }];
-  while (queue.length) {
-    queue.sort((a, b) => a.cost - b.cost);
-    const { cell, cost: cellCost } = queue.shift();
-    if (cell === to) break;
-    if (cellCost > (cost.get(key(cell)) ?? Infinity)) continue;
-    for (const next of openNeighbours(maze, cell, gatesOpen)) {
-      const depth = Math.max(0, tideLevel - next.height);
-      const step = 1 + depth * 14 + (next.explored ? 0 : 0.35);
-      const total = cellCost + step;
-      if (total < (cost.get(key(next)) ?? Infinity)) {
-        cost.set(key(next), total);
-        cameFrom.set(key(next), cell);
-        queue.push({ cell: next, cost: total });
-      }
+// Breadth-first distances from one cell; -1 where unreachable. `blocked`
+// optionally names one cell that cannot be entered (the locked exit door).
+export function bfsDistances(maze, sx, sy, blocked = null) {
+  const dist = new Int32Array(maze.w * maze.h).fill(-1);
+  const queue = [sy * maze.w + sx];
+  dist[sy * maze.w + sx] = 0;
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    const cx = cur % maze.w, cy = (cur / maze.w) | 0;
+    for (const n of openNeighbours(maze, cx, cy)) {
+      const ni = n.y * maze.w + n.x;
+      if (dist[ni] !== -1) continue;
+      if (blocked && n.x === blocked.x && n.y === blocked.y) continue;
+      dist[ni] = dist[cur] + 1;
+      queue.push(ni);
     }
   }
-  if (!cameFrom.has(key(to)) && from !== to) return null;
-  const route = [to];
-  let cur = to;
-  while (cur !== from) {
-    cur = cameFrom.get(key(cur));
-    if (!cur) return null;
-    route.push(cur);
-  }
-  return route.reverse();
+  return dist;
 }
 
-export function deadEnds(maze) {
-  return maze.cells.filter((cell) => {
-    const open = DIRS.filter((d) => !cell.walls[d.wall]).length;
-    return open === 1;
-  });
-}
-
-export function farthestCell(maze, from, gatesOpen) {
-  const dist = new Map([[from, 0]]);
-  const queue = [from];
-  let best = from;
-  while (queue.length) {
-    const cell = queue.shift();
-    for (const next of openNeighbours(maze, cell, gatesOpen)) {
-      if (!dist.has(next)) {
-        dist.set(next, dist.get(cell) + 1);
-        if (dist.get(next) > dist.get(best)) best = next;
-        queue.push(next);
-      }
+export function shortestPath(maze, sx, sy, tx, ty, blocked = null) {
+  // `blocked` is one cell or a list of cells that cannot be entered
+  // (the locked exit, or the key while the gardener is only exploring).
+  const blockedSet = new Set((Array.isArray(blocked) ? blocked : blocked ? [blocked] : [])
+    .map(c => c.y * maze.w + c.x));
+  const prev = new Int32Array(maze.w * maze.h).fill(-2);
+  const queue = [sy * maze.w + sx];
+  prev[sy * maze.w + sx] = -1;
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    const cx = cur % maze.w, cy = (cur / maze.w) | 0;
+    if (cx === tx && cy === ty) break;
+    for (const n of openNeighbours(maze, cx, cy)) {
+      const ni = n.y * maze.w + n.x;
+      if (prev[ni] !== -2) continue;
+      if (blockedSet.has(n.y * maze.w + n.x) && !(n.x === tx && n.y === ty)) continue;
+      prev[ni] = cur;
+      queue.push(ni);
     }
   }
-  return { cell: best, distance: dist.get(best) || 0, dist };
+  const target = ty * maze.w + tx;
+  if (prev[target] === -2) return null;
+  const path = [];
+  for (let cur = target; cur !== -1; cur = prev[cur]) {
+    path.push({ x: cur % maze.w, y: (cur / maze.w) | 0 });
+  }
+  return path.reverse();
+}
+
+function carvePerfectMaze(w, h, rng) {
+  const vWall = Array.from({ length: h }, () => new Array(w + 1).fill(true));
+  const hWall = Array.from({ length: h + 1 }, () => new Array(w).fill(true));
+  const seen = new Uint8Array(w * h);
+  const stack = [{ x: 0, y: 0 }];
+  seen[0] = 1;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const options = DIRS
+      .map(d => ({ x: cur.x + d.dx, y: cur.y + d.dy, d }))
+      .filter(n => n.x >= 0 && n.y >= 0 && n.x < w && n.y < h && !seen[n.y * w + n.x]);
+    if (!options.length) { stack.pop(); continue; }
+    const pick = options[(rng() * options.length) | 0];
+    if (pick.d.dx === 1) vWall[cur.y][cur.x + 1] = false;
+    if (pick.d.dx === -1) vWall[cur.y][cur.x] = false;
+    if (pick.d.dy === 1) hWall[cur.y + 1][cur.x] = false;
+    if (pick.d.dy === -1) hWall[cur.y][cur.x] = false;
+    seen[pick.y * w + pick.x] = 1;
+    stack.push({ x: pick.x, y: pick.y });
+  }
+  return { w, h, vWall, hWall };
+}
+
+function braidLoops(maze, rng, count) {
+  // Knock extra holes so the garden has loops: a wrong turn costs time and
+  // a sentry encounter, not a dead restart.
+  let knocked = 0, guard = 0;
+  while (knocked < count && guard++ < count * 40) {
+    if (rng() < 0.5) {
+      const y = (rng() * maze.h) | 0, c = 1 + ((rng() * (maze.w - 1)) | 0);
+      if (maze.vWall[y][c]) { maze.vWall[y][c] = false; knocked++; }
+    } else {
+      const r = 1 + ((rng() * (maze.h - 1)) | 0), x = (rng() * maze.w) | 0;
+      if (maze.hWall[r][x]) { maze.hWall[r][x] = false; knocked++; }
+    }
+  }
+}
+
+// A fold quadrant is inset one cell from the outer hedge, so mirroring it
+// can never open the garden wall. `corner` is 'se' | 'sw' | 'ne' | 'nw'.
+export function foldQuadrant(w, h, corner) {
+  const qw = Math.max(4, Math.floor(w / 2) - 1);
+  const qh = Math.max(4, Math.floor(h / 2) - 1);
+  const x0 = corner.endsWith('e') ? w - 1 - qw : 1;
+  const y0 = corner.startsWith('s') ? h - 1 - qh : 1;
+  return { x0, y0, qw, qh, corner };
+}
+
+// Mirror every wall segment of the quadrant left-to-right, in place.
+// Applying it twice restores the maze exactly (it is its own inverse),
+// which is what makes a wrong fold recoverable instead of a soft-lock.
+export function applyFold(maze, quad) {
+  const { x0, y0, qw, qh } = quad;
+  for (let y = y0; y < y0 + qh; y++) {
+    const row = maze.vWall[y];
+    const before = row.slice(x0, x0 + qw + 1);
+    for (let i = 0; i <= qw; i++) row[x0 + i] = before[qw - i];
+  }
+  for (let r = y0; r <= y0 + qh; r++) {
+    const row = maze.hWall[r];
+    const before = row.slice(x0, x0 + qw);
+    for (let i = 0; i < qw; i++) row[x0 + i] = before[qw - 1 - i];
+  }
+}
+
+export function countWallChanges(maze, quad) {
+  const copy = {
+    w: maze.w, h: maze.h,
+    vWall: maze.vWall.map(r => r.slice()),
+    hWall: maze.hWall.map(r => r.slice()),
+  };
+  applyFold(copy, quad);
+  let changed = 0;
+  for (let y = 0; y < maze.h; y++)
+    for (let c = 0; c <= maze.w; c++)
+      if (copy.vWall[y][c] !== maze.vWall[y][c]) changed++;
+  for (let r = 0; r <= maze.h; r++)
+    for (let x = 0; x < maze.w; x++)
+      if (copy.hWall[r][x] !== maze.hWall[r][x]) changed++;
+  return changed;
+}
+
+function farthestCell(dist, w, h, accept) {
+  let best = null, bestD = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const d = dist[y * w + x];
+    if (d > bestD && accept(x, y, d)) { bestD = d; best = { x, y, d }; }
+  }
+  return best;
+}
+
+// Build one level's maze and prove it fair before returning: in EVERY fold
+// state (each lever on or off) the key is reachable from the start with the
+// exit door still locked, and the exit is reachable once the key is held.
+// If a seed fails, braid more loops; if it still fails, move to the next
+// seed. Deterministic: same spec in, same garden out, every run.
+export function buildLevelMaze(spec) {
+  const corners = spec.foldCorners;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const seed = (spec.seed + attempt * 7919) >>> 0;
+    const rng = makeRng(seed);
+    const maze = carvePerfectMaze(spec.w, spec.h, rng);
+    braidLoops(maze, rng, spec.loops);
+    const quads = corners.map(c => foldQuadrant(spec.w, spec.h, c));
+    if (quads.some(q => countWallChanges(maze, q) < 6)) continue;
+
+    // Start, exit fountain and key all sit one cell in from the outer
+    // hedge, so their figures and labels are never clipped by a corner.
+    const start = { x: 1, y: spec.h - 2 };
+    const exit = { x: spec.w - 2, y: 1 };
+    // One lever per quadrant, on the quadrant's inner vertical rim at
+    // mid-height: two quadrants never share a lever cell, so each fold
+    // can be pulled (and read) separately.
+    const leverCells = quads.map(q => ({
+      x: q.corner.endsWith('e') ? q.x0 - 1 : q.x0 + q.qw,
+      y: q.y0 + Math.floor(q.qh / 2),
+    }));
+    if (leverCells.some((l, i) => leverCells.some((m, j) => j > i && l.x === m.x && l.y === m.y)))
+      continue;
+    const distStart = bfsDistances(maze, start.x, start.y);
+    const keySpot = farthestCell(distStart, spec.w, spec.h,
+      (x, y, d) => d > 6
+        && x >= 1 && x <= spec.w - 2 && y >= 1 && y <= spec.h - 2
+        && !(x === exit.x && y === exit.y)
+        && Math.abs(x - exit.x) + Math.abs(y - exit.y) > 2
+        && !leverCells.some(l => l.x === x && l.y === y));
+    if (!keySpot) continue;
+    const key = { x: keySpot.x, y: keySpot.y };
+
+    let fair = true;
+    for (let mask = 0; mask < (1 << quads.length) && fair; mask++) {
+      quads.forEach((q, i) => { if (mask & (1 << i)) applyFold(maze, q); });
+      const toKey = bfsDistances(maze, start.x, start.y, exit);
+      const keyOk = toKey[key.y * spec.w + key.x] >= 0;
+      const leverOk = leverCells.every(l => toKey[l.y * spec.w + l.x] >= 0);
+      const toExit = bfsDistances(maze, key.x, key.y);
+      const exitOk = toExit[exit.y * spec.w + exit.x] >= 0;
+      if (!keyOk || !leverOk || !exitOk) fair = false;
+      quads.forEach((q, i) => { if (mask & (1 << i)) applyFold(maze, q); });
+    }
+    if (!fair) continue;
+
+    // Sentry posts: far from the start, spread apart, never on key/exit.
+    const sentries = [];
+    const ranked = [];
+    for (let y = 1; y < spec.h - 1; y++) for (let x = 1; x < spec.w - 1; x++) {
+      const d = distStart[y * spec.w + x];
+      if (d > spec.w * 0.55 && !(x === key.x && y === key.y) && !(x === exit.x && y === exit.y))
+        ranked.push({ x, y, d });
+    }
+    ranked.sort((a, b) => b.d - a.d);
+    for (const cell of ranked) {
+      if (sentries.length >= spec.sentries) break;
+      if (sentries.every(s => Math.abs(s.x - cell.x) + Math.abs(s.y - cell.y) >= 5))
+        sentries.push({ x: cell.x, y: cell.y });
+    }
+    return { maze, seed, start, exit, key, quads, leverCells, sentryPosts: sentries };
+  }
+  throw new Error('no fair maze found for spec ' + JSON.stringify(spec));
 }
