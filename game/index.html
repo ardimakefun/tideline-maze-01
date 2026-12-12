@@ -1,15 +1,19 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TIDELINE — The Drowning Maze</title>
+<title>FOLDWARD — the maze that folds</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main id="stage">
-  <canvas id="game" width="1280" height="800" aria-label="Tideline, a maze game where the tide floods the corridors"></canvas>
-  <p id="fallback">Tideline needs a desktop browser with canvas. WASD or arrows to walk, mouse to chart a route.</p>
+  <canvas id="game" width="1280" height="800"></canvas>
+  <p id="controls">
+    WASD / arrows — walk &nbsp;·&nbsp; Shift — dash &nbsp;·&nbsp; Space at a lever — FOLD the garden
+    &nbsp;·&nbsp; Hover — preview route &nbsp;·&nbsp; Click — walk there &nbsp;·&nbsp; P pause &nbsp;·&nbsp; R restart &nbsp;·&nbsp; M mute
+    &nbsp;·&nbsp; 1–8 garden select
+  </p>
 </main>
 <script type="module" src="src/main.js"></script>
 </body>
