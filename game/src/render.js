@@ -90,13 +90,15 @@ function drawHud(ctx, state) {
     x += label === "TIDE" ? 252 : 118;
   }
   // Breath and tide gauges at the right end of the bar.
-  drawGauge(ctx, 1086, 14, 168, 15, state.breath.value, "#7fd4c1", "BREATH");
+  drawGauge(ctx, 1086, 14, 168, 15, state.breath.value,
+    state.breath.value < 0.4 ? "#e8542e" : state.breath.value < 0.7 ? "#e8a04c" : "#7fd4c1",
+    state.breath.value < 0.4 ? "BREATH!" : "BREATH");
   drawGauge(ctx, 1086, 40, 168, 15, state.tide.level / 0.8, state.tide.rising ? "#e8a04c" : "#4ca8e8",
     state.tide.rising ? "TIDE RISING ▲" : "TIDE EBBING ▼");
 }
 
 function drawGauge(ctx, x, y, w, h, frac, color, label) {
-  ctx.font = "bold 10px Verdana, sans-serif";
+  ctx.font = "bold 11.5px Verdana, sans-serif";
   ctx.fillStyle = "#9fc6bd";
   ctx.fillText(label, x, y + h / 2 + 1);
   const barX = x + 86, barW = w - 86;
@@ -125,7 +127,7 @@ function drawBoard(ctx, state, t) {
     ctx.fillStyle = shade(cell.inked ? "#8fb8a4" : pal.floor, lift - (cell.inked ? 18 : 0));
     ctx.fillRect(cx, cy, geo.cell + 1, geo.cell + 1);
     if (!cell.explored) {
-      ctx.fillStyle = "rgba(10,32,48,0.16)";
+      ctx.fillStyle = "rgba(7,22,36,0.36)";
       ctx.fillRect(cx, cy, geo.cell + 1, geo.cell + 1);
     }
   }
@@ -134,7 +136,7 @@ function drawBoard(ctx, state, t) {
     const depth = state.tide.level - cell.height;
     if (depth <= 0) continue;
     const cx = geo.x + cell.x * geo.cell, cy = geo.y + cell.y * geo.cell;
-    const alpha = Math.min(0.88, 0.34 + depth * 1.5);
+    const alpha = Math.min(0.94, 0.55 + depth * 1.6);
     ctx.fillStyle = pal.water;
     ctx.globalAlpha = alpha;
     ctx.fillRect(cx, cy, geo.cell + 1, geo.cell + 1);
@@ -145,6 +147,19 @@ function drawBoard(ctx, state, t) {
     const wy = cy + geo.cell * (0.35 + 0.18 * Math.sin(t * 2.2 + cell.x * 1.3 + cell.y));
     ctx.moveTo(cx + 3, wy);
     ctx.quadraticCurveTo(cx + geo.cell / 2, wy - 3, cx + geo.cell - 3, wy);
+    ctx.stroke();
+    // Shoreline foam where water meets dry sand: one sea, not blue tiles.
+    ctx.strokeStyle = "rgba(240,255,252,0.85)";
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    const dry = (nx, ny) => {
+      if (nx < 0 || ny < 0 || nx >= maze.cols || ny >= maze.rows) return true;
+      return state.tide.level - maze.cells[ny * maze.cols + nx].height <= 0;
+    };
+    if (dry(cell.x, cell.y - 1)) { ctx.moveTo(cx, cy + 1.5); ctx.lineTo(cx + geo.cell, cy + 1.5); }
+    if (dry(cell.x, cell.y + 1)) { ctx.moveTo(cx, cy + geo.cell - 1.5); ctx.lineTo(cx + geo.cell, cy + geo.cell - 1.5); }
+    if (dry(cell.x - 1, cell.y)) { ctx.moveTo(cx + 1.5, cy); ctx.lineTo(cx + 1.5, cy + geo.cell); }
+    if (dry(cell.x + 1, cell.y)) { ctx.moveTo(cx + geo.cell - 1.5, cy); ctx.lineTo(cx + geo.cell - 1.5, cy + geo.cell); }
     ctx.stroke();
   }
   drawRoute(ctx, state, geo);
@@ -244,10 +259,29 @@ function drawPickups(ctx, state, geo, t) {
   }
 }
 
+function strokeAllWalls(ctx, state, geo) {
+  for (const cell of state.maze.cells) {
+    const x = geo.x + cell.x * geo.cell, y = geo.y + cell.y * geo.cell;
+    if (cell.walls.n) { ctx.moveTo(x, y); ctx.lineTo(x + geo.cell, y); }
+    if (cell.walls.w) { ctx.moveTo(x, y); ctx.lineTo(x, y + geo.cell); }
+    if (cell.x === state.maze.cols - 1 && cell.walls.e) { ctx.moveTo(x + geo.cell, y); ctx.lineTo(x + geo.cell, y + geo.cell); }
+    if (cell.y === state.maze.rows - 1 && cell.walls.s) { ctx.moveTo(x, y + geo.cell); ctx.lineTo(x + geo.cell, y + geo.cell); }
+  }
+}
+
 function drawWallsAndGates(ctx, state, geo) {
   const pal = state.level.palette;
-  const thick = Math.max(5, geo.cell * 0.17);
+  const thick = Math.max(6, geo.cell * 0.22);
   ctx.lineCap = "round";
+  // Drop shadow pass so walls stand off the sand and the water.
+  ctx.save();
+  ctx.translate(4, 5);
+  ctx.strokeStyle = "rgba(3,12,20,0.42)";
+  ctx.lineWidth = thick * 1.05;
+  ctx.beginPath();
+  strokeAllWalls(ctx, state, geo);
+  ctx.stroke();
+  ctx.restore();
   for (const pass of [0, 1]) {
     ctx.strokeStyle = pass === 0 ? pal.wall : pal.wallTop;
     ctx.lineWidth = pass === 0 ? thick : thick * 0.45;
@@ -284,10 +318,11 @@ function drawWallsAndGates(ctx, state, geo) {
     // Pair-letter badge drawn unrotated at the gate's edge midpoint.
     const bx = gate.dir === "e" ? x + geo.cell : x + geo.cell / 2;
     const by = gate.dir === "e" ? y + geo.cell / 2 : y + geo.cell;
-    ctx.fillStyle = "#fff4de";
+    // Shut gates: solid orange badge. Open gates: pale green, route passes.
+    ctx.fillStyle = open ? "#dff5e2" : "#e8762a";
     ctx.beginPath(); ctx.arc(bx, by, Math.max(9, geo.cell * 0.26), 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#8a4416"; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = "#7a3a10";
+    ctx.strokeStyle = open ? "#2e7d4f" : "#8a4416"; ctx.lineWidth = 2.4; ctx.stroke();
+    ctx.fillStyle = open ? "#1e5c38" : "#ffffff";
     ctx.font = `bold ${Math.max(11, geo.cell * 0.34)}px Verdana, sans-serif`;
     ctx.textAlign = "center";
     ctx.fillText(gate.label, bx, by + 1);
@@ -327,12 +362,21 @@ function drawBeacon(ctx, state, geo, t) {
   ctx.fillStyle = "#10222e";
   ctx.font = `bold ${Math.max(11, geo.cell * 0.34)}px Verdana, sans-serif`;
   ctx.textAlign = "center";
-  const label = open ? "EXIT · LIT" : `EXIT · ${state.level.shards - state.shardsGot} SHARDS`;
-  const w = ctx.measureText(label).width + 16;
-  ctx.fillStyle = open ? "rgba(255,210,76,0.95)" : "rgba(16,34,46,0.88)";
-  roundRect(ctx, c.x - w / 2, c.y + geo.cell * 0.52, w, 22, 8); ctx.fill();
-  ctx.fillStyle = open ? "#4a3205" : "#cfe4da";
-  ctx.fillText(label, c.x, c.y + geo.cell * 0.52 + 12);
+  const remaining = state.level.shards - state.shardsGot;
+  const label = open ? "EXIT · LIT" : `EXIT · ${remaining} ${remaining === 1 ? "SHARD" : "SHARDS"}`;
+  const w = ctx.measureText(label).width + 18;
+  // Clamp the badge inside the board, above the tower on the last row.
+  const labelY = state.exit.y >= state.maze.rows - 1
+    ? c.y - geo.cell * 0.52 - 24 : c.y + geo.cell * 0.52;
+  const labelX = Math.max(geo.x + w / 2, Math.min(geo.x + geo.w - w / 2, c.x));
+  ctx.strokeStyle = "rgba(20,34,44,0.9)";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(c.x, c.y, geo.cell * 0.52, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = open ? "rgba(255,210,76,0.97)" : "rgba(16,34,46,0.92)";
+  roundRect(ctx, labelX - w / 2, labelY, w, 24, 8); ctx.fill();
+  ctx.strokeStyle = open ? "#8a5a12" : "#7fd4c1"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = open ? "#4a3205" : "#eafff8";
+  ctx.fillText(label, labelX, labelY + 13);
   ctx.textAlign = "left";
 }
 
@@ -357,6 +401,9 @@ function drawKeeper(ctx, state, geo, t) {
   ctx.quadraticCurveTo(px - r * 0.7, py - r * 0.5 + bob, px, py - r * 0.62 + bob);
   ctx.quadraticCurveTo(px + r * 0.7, py - r * 0.5 + bob, px + r * 0.78, py + r * 1.0);
   ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "rgba(255,244,220,0.9)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
   ctx.fillStyle = "#f2c79b";
   ctx.beginPath(); ctx.arc(px, py - r * 0.78 + bob, r * 0.52, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = "#8a3b1e";
@@ -392,6 +439,10 @@ function drawRail(ctx, state, t) {
   ctx.fillStyle = "#f3e5c3";
   ctx.font = "bold 19px Georgia, serif";
   ctx.fillText("THE CHART", x + 18, VIEW.boardY + 30);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#7fd4c1";
+  ctx.fillText(`${state.chartedPct}% charted`, x + w - 18, VIEW.boardY + 30);
+  ctx.textAlign = "left";
   ctx.font = "italic 13.5px Georgia, serif";
   ctx.fillStyle = "#9fc6bd";
   ctx.fillText("fills in as you walk · fog hides the rest", x + 18, VIEW.boardY + 52);
@@ -476,9 +527,10 @@ function drawRail(ctx, state, t) {
   ];
   for (const line of controls) { ctx.fillText(line, x + 18, y); y += 21; }
   if (state.toast && state.toast.until > performance.now()) {
-    ctx.fillStyle = "rgba(255,210,76,0.96)";
+    ctx.fillStyle = "rgba(10,30,44,0.94)";
     roundRect(ctx, x + 18, VIEW.boardY + VIEW.boardH - 52, w - 36, 36, 9); ctx.fill();
-    ctx.fillStyle = "#43300a";
+    ctx.strokeStyle = "rgba(255,210,76,0.8)"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#ffe9b0";
     ctx.font = "bold 14.5px Verdana, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText(state.toast.text, x + w / 2, VIEW.boardY + VIEW.boardH - 33, w - 52);
