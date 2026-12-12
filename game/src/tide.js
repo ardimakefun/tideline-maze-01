@@ -60,7 +60,8 @@ export function placeGates(maze, rng, pairCount) {
     const pair = Math.floor(gates.length / 2);
     const gate = {
       id: gates.length, pair, cell: pick.cell, dir: pick.dir,
-      label: String.fromCharCode(65 + pair),
+      // Every A gate moves together, opposite every B gate, at any level.
+      label: gates.length % 2 === 0 ? "A" : "B",
     };
     pick.cell.gate = gate;
     gates.push(gate);
