@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/best-maze-game-20261212-1200/ardimakefun/tideline-maze-01/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
 [![reward](https://make.fun/badge/best-maze-game-20261212-1200/ardimakefun/tideline-maze-01/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
 
-TIDELINE — the drowning maze. Six tidal mazes where the rising sea floods the low corridors first: gather beacon shards from the dead ends, turn sluice wheels to swap opposed gates A/B, chart the fogged map with your lantern, and reach the lit EXIT before the peak. Timed, step-counted, keyboard and mouse, fully offline.
+FOLDWARD — the maze that folds. Eight hedge-garden dioramas (spring hedge, autumn orchard, snow pine, desert cactus, night firefly, rose court, bamboo hollow, ember court) where pulling a fold lever mirrors a whole quadrant of the maze left-to-right, moving its openings and rewriting your route. Fetch the gold key, mind the patrolling fox sentries — a catch costs a heart — then open the EXIT fountain. Gardens grow, foxes multiply and a second fold lever joins from garden three on. The parchment garden chart in the side rail inks gold as you walk, hovering previews your dotted route and clicking walks it; every run is timed and step-counted, with star ratings per garden and a total for all eight. Keyboard and mouse, fully offline, no assets.
 
 ## Run it
 
@@ -19,7 +19,7 @@ Hand in / grade locally (Node 22):
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Controls: WASD/arrows walk, Shift dash, mouse click charts a dry route and follows it, Space turns a sluice wheel, R restart, P pause, M mute, 1–6 select tide.
+Controls: WASD/arrows walk, Shift dash, Space at a lever folds the garden, mouse hover previews the dotted route, click walks there, P pause, R restart, M mute, 1–8 select garden.
 
 ---
 
