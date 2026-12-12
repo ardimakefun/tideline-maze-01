@@ -1,0 +1,16 @@
+/* Tideline stage: one fixed 1280x800 canvas, letterboxed on any desktop. */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #07131d; height: 100%; }
+body {
+  display: flex; align-items: center; justify-content: center;
+  font-family: Georgia, "Times New Roman", serif; color: #d9e8dd;
+  background: radial-gradient(1200px 700px at 50% 38%, #123044 0%, #07131d 68%);
+}
+#stage { position: relative; width: min(100vw, 160vh); }
+#game {
+  display: block; width: 100%; height: auto; border-radius: 10px;
+  box-shadow: 0 24px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(148,197,184,.25);
+  cursor: crosshair; background: #0b2233;
+}
+#fallback { position: absolute; left: -9999px; }
+</style>
