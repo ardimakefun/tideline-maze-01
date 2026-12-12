@@ -421,7 +421,8 @@ function stageShot(name) {
   state.lanterns.forEach((lamp) => { if (lamp.cell.explored) lamp.lit = true; });
   state.breath.value = stage.breath ?? 1;
   state.tide.phase = stage.tidePhase;
-  advanceTide(state.tide, 0);
+  advanceTide(state.tide, 0.01);
+  state.tide.rising = stage.tidePhase < 0.5;
   const left = state.level.shards - state.shardsGot;
   state.objective = state.shardsGot >= state.level.shards
     ? "The beacon is LIT — reach the EXIT before the peak"
@@ -429,6 +430,10 @@ function stageShot(name) {
   revealAround(state.player.x, state.player.y);
   state.phase = "play";
   if (stage.finish) {
+    // Cumulative totals from the five tides already crossed.
+    state.totalTime = 754;
+    state.totalSteps = 612;
+    state.score = 4860;
     state.player.x = state.exit.x + 0.5;
     state.player.y = state.exit.y + 0.5;
     revealAround(state.player.x, state.player.y);
